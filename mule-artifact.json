@@ -1,0 +1,8 @@
+{
+  "minMuleVersion": "4.4.0",
+  "name": "comms-api",
+  "configs": ["global-config.xml", "comms-api-impl.xml"],
+  "secureProperties": ["secure::sendgrid.api-key", "secure::twilio.auth-token", "secure::twilio.account-sid"],
+  "classLoaderModelLoaderDescriptor": { "id": "mule", "attributes": { "exportedResources": [] } },
+  "bundleDescriptorLoader": { "id": "mule", "attributes": {} }
+}

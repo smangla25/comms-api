@@ -1,0 +1,10 @@
+http:
+  listener:
+    port: 8083
+
+comms:
+  from:
+    email: "noreply@company.com"
+    name: "Company Platform"
+  sms:
+    fromNumber: "+14155550100"

@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core https://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http https://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+          http://www.mulesoft.org/schema/mule/ee/core https://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <flow name="post-notifications-flow">
+        <http:listener config-ref="HTTP_Listener_Config" path="/api/v2/notifications" allowedMethods="POST"/>
+
+        <set-variable variableName="correlationId" value="#[attributes.headers.'X-Correlation-ID' default uuid()]" doc:name="Set Correlation ID"/>
+
+        <choice doc:name="Validate">
+            <when expression="#[payload.notificationType == null]">
+                <raise-error type="APP:INVALID_REQUEST" description="notificationType is required"/>
+            </when>
+            <when expression="#[payload.recipientGroup == null and payload.recipientAddress == null]">
+                <raise-error type="APP:INVALID_REQUEST" description="recipientGroup or recipientAddress is required"/>
+            </when>
+        </choice>
+
+        <logger message="#['[' ++ vars.correlationId ++ '] Dispatching ' ++ payload.notificationType]" level="INFO" category="com.company.comms-api"/>
+
+        <choice doc:name="Route by Type">
+            <when expression="#[payload.notificationType == 'PARTIAL_STOCK_ALERT' or payload.notificationType == 'ORDER_CONFIRMATION']">
+                <flow-ref name="send-email-subflow" doc:name="Send Email"/>
+            </when>
+            <when expression="#[payload.notificationType == 'WELCOME_SMS' or payload.notificationType == 'DISPATCH_SMS']">
+                <flow-ref name="send-sms-subflow" doc:name="Send SMS"/>
+            </when>
+            <otherwise>
+                <raise-error type="APP:UNSUPPORTED_TYPE" description="#['Unsupported notificationType: ' ++ payload.notificationType]"/>
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-propagate type="APP:INVALID_REQUEST">
+                <ee:transform>
+                    <ee:message><ee:set-payload><![CDATA[%dw 2.0 output application/json --- { errorCode: "INVALID_REQUEST", correlationId: vars.correlationId, message: error.description }]]></ee:set-payload></ee:message>
+                    <ee:variables><ee:set-variable variableName="httpStatus">400</ee:set-variable></ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="ANY">
+                <logger message="#['[' ++ vars.correlationId ++ '] ERROR: ' ++ error.description]" level="ERROR" category="com.company.comms-api"/>
+                <ee:transform>
+                    <ee:message><ee:set-payload><![CDATA[%dw 2.0 output application/json --- { errorCode: "NOTIFICATION_DISPATCH_FAILED", correlationId: vars.correlationId, message: "Failed to dispatch notification" }]]></ee:set-payload></ee:message>
+                    <ee:variables><ee:set-variable variableName="httpStatus">500</ee:set-variable></ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+    <sub-flow name="send-email-subflow">
+        <ee:transform doc:name="Build SendGrid Request">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+                    %dw 2.0
+                    output application/json
+                    ---
+                    {
+                        personalizations: [{ to: [{ email: payload.recipientAddress default payload.recipientGroup }] }],
+                        from: { email: p('comms.from.email'), name: p('comms.from.name') },
+                        template_id: payload.templateId,
+                        dynamic_template_data: payload.templateVariables default {}
+                    }
+                ]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <http:request method="POST" config-ref="SendGrid_Request_Config" path="/v3/mail/send">
+            <http:headers><![CDATA[#[{ 'Authorization': 'Bearer ' ++ p('secure::sendgrid.api-key'), 'Content-Type': 'application/json' }]]]></http:headers>
+            <http:response-validator><http:success-status-code-validator values="200,202"/></http:response-validator>
+        </http:request>
+        <ee:transform>
+            <ee:message><ee:set-payload><![CDATA[%dw 2.0 output application/json --- { notificationId: uuid(), status: "DISPATCHED", channel: "EMAIL", correlationId: vars.correlationId }]]></ee:set-payload></ee:message>
+            <ee:variables><ee:set-variable variableName="httpStatus">202</ee:set-variable></ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <sub-flow name="send-sms-subflow">
+        <ee:transform doc:name="Build Twilio Request">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+                    %dw 2.0
+                    output application/x-www-form-urlencoded
+                    ---
+                    { To: payload.recipientAddress, From: p('comms.sms.fromNumber'), Body: payload.templateVariables.message default "Notification from Company Platform" }
+                ]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <http:request method="POST" config-ref="Twilio_Request_Config"
+            path="#['/2010-04-01/Accounts/' ++ p('secure::twilio.account-sid') ++ '/Messages.json']">
+            <http:headers><![CDATA[#[{ 'Content-Type': 'application/x-www-form-urlencoded' }]]]></http:headers>
+        </http:request>
+        <ee:transform>
+            <ee:message><ee:set-payload><![CDATA[%dw 2.0 output application/json --- { notificationId: uuid(), status: "DISPATCHED", channel: "SMS", correlationId: vars.correlationId }]]></ee:set-payload></ee:message>
+            <ee:variables><ee:set-variable variableName="httpStatus">202</ee:set-variable></ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <flow name="get-health-flow">
+        <http:listener config-ref="HTTP_Listener_Config" path="/api/v2/health" allowedMethods="GET"/>
+        <ee:transform><ee:message><ee:set-payload><![CDATA[%dw 2.0 output application/json --- { status: "UP", version: "2.0.1", channels: ["EMAIL", "SMS"] }]]></ee:set-payload></ee:message></ee:transform>
+    </flow>
+
+</mule>
